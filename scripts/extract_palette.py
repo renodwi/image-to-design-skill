@@ -22,12 +22,14 @@ import math
 import re
 import sys
 from typing import Any, Iterable
+import warnings
 
 HEX_PATTERN = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 HEX_ALPHA_PATTERN = re.compile(r"^#?([0-9a-fA-F]{4}|[0-9a-fA-F]{8})$")
 MAX_TOP = 256
 MAX_IMAGE_DIM = 400
 MAX_SAMPLE_PIXELS = MAX_IMAGE_DIM * MAX_IMAGE_DIM
+MAX_INPUT_PIXELS = 50_000_000
 MIN_SHORT_DIM = 240
 MAX_LONG_DIM = 2000
 FINE_BIN_THRESHOLD = 1500
@@ -442,20 +444,37 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
             "Dependensi 'Pillow' belum terpasang. Pasang terlebih dahulu dengan: pip install pillow"
         ) from exc
 
-    with Image.open(image_path) as img:
-        # Convert to RGBA before downsampling so palette-mode ("P") indexed transparency is preserved
-        rgba = img.convert("RGBA")
-        # Downsample deterministically without inventing interpolated colors, preserving short-side strokes
-        target_size = _compute_sample_size(rgba.width, rgba.height)
-        if target_size != (rgba.width, rgba.height):
-            rgba = rgba.resize(target_size, Image.Resampling.NEAREST)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(image_path) as img:
+                if img.width <= 0 or img.height <= 0:
+                    raise ValueError("Dimensi gambar tidak valid.")
+                pixel_count = img.width * img.height
+                if pixel_count > MAX_INPUT_PIXELS:
+                    raise ValueError(
+                        f"Dimensi gambar terlalu besar ({img.width}x{img.height} = {pixel_count:,} piksel); "
+                        f"batas aman maksimum adalah {MAX_INPUT_PIXELS:,} piksel (decompression bomb guard). "
+                        "Perkecil resolusi gambar terlebih dahulu."
+                    )
 
-        raw_pixels = (
-            rgba.get_flattened_data()
-            if hasattr(rgba, "get_flattened_data")
-            else rgba.getdata()
-        )
-        pixels = list(raw_pixels)
+                # Convert to RGBA before downsampling so palette-mode ("P") indexed transparency is preserved
+                rgba = img.convert("RGBA")
+                # Downsample deterministically without inventing interpolated colors, preserving short-side strokes
+                target_size = _compute_sample_size(rgba.width, rgba.height)
+                if target_size != (rgba.width, rgba.height):
+                    rgba = rgba.resize(target_size, Image.Resampling.NEAREST)
+
+                raw_pixels = (
+                    rgba.get_flattened_data()
+                    if hasattr(rgba, "get_flattened_data")
+                    else rgba.getdata()
+                )
+                pixels = list(raw_pixels)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"Gambar ditolak karena melebihi batas aman ukuran piksel (decompression bomb): {exc}"
+        ) from exc
 
     # Filter out mostly transparent pixels; fall back to all pixels if image is fully transparent
     opaque_rgb = [(r, g, b) for (r, g, b, a) in pixels if a >= 128]

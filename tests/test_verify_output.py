@@ -206,6 +206,133 @@ class TestVerifyOutput(unittest.TestCase):
             self.assertEqual(code_missing, 1)
             self.assertIn("Error:", stderr.getvalue())
 
+    def test_cli_flags_in_design_md_not_misclassified_as_missing_css_tokens(self) -> None:
+        design_with_cli_flags = (
+            VALID_DESIGN
+            + "\n## 12. Instruksi Eksekusi untuk AI Lain\n"
+            + "Ekstrak warna dengan `--image`, cek kontras `--contrast`, campuran `--blend` + `--text`, "
+            + "dan validasi `--design` `--html` `--strict` `--json` (`--top 8`).\n"
+            + "```bash\n"
+            + "python scripts/extract_palette.py --image screen.png --top 8 --json\n"
+            + "python scripts/verify_output.py --design DESIGN.md --html index.html --strict --full-page\n"
+            + "```\n"
+        )
+        report = vo.verify_output(VALID_HTML, design_with_cli_flags)
+        self.assertTrue(report.ok, msg=f"Unexpected errors: {report.errors}")
+        self.assertEqual(
+            report.design_tokens,
+            ["--color-accent", "--color-bg", "--color-scrim", "--color-text"],
+        )
+
+        # If a real CSS token happens to share a name with a CLI flag (e.g. --text), it is still synced
+        html_with_text_token = VALID_HTML.replace(
+            "--color-scrim: rgba(15, 23, 42, 0.5);",
+            "--color-scrim: rgba(15, 23, 42, 0.5);\n      --text: #111827;",
+        )
+        report_missing_text = vo.verify_output(html_with_text_token, VALID_DESIGN)
+        self.assertFalse(report_missing_text.ok)
+        self.assertTrue(any("--text" in err for err in report_missing_text.errors))
+
+        design_with_text_token = VALID_DESIGN + "| `--text` | `#111827` | Text alias | `17.7:1` | `[Terukur]` |\n"
+        report_synced_text = vo.verify_output(html_with_text_token, design_with_text_token)
+        self.assertTrue(report_synced_text.ok, msg=f"Unexpected errors: {report_synced_text.errors}")
+
+    def test_xss_and_unsafe_dom_patterns_rejected(self) -> None:
+        # Safe JS comments and safe DOM APIs must pass
+        safe_script = """
+        <script>
+          // Hindari innerHTML, outerHTML, insertAdjacentHTML, document.write(, eval(, new Function(
+          /* javascript: dan onclick= dilarang */
+          const node = document.createElement("span");
+          node.textContent = "Aman";
+          const calc = { evaluate: (x) => x + 1 };
+          calc.evaluate(1);
+        </script>
+        </body>"""
+        report_safe = vo.verify_output(VALID_HTML.replace("</body>", safe_script), VALID_DESIGN)
+        self.assertTrue(report_safe.ok, msg=f"Unexpected errors: {report_safe.errors}")
+
+        unsafe_snippets = [
+            ("innerHTML", "<script>el.innerHTML = userText;</script>"),
+            ("outerHTML", "<script>el.outerHTML = '<p>x</p>';</script>"),
+            ("insertAdjacentHTML", "<script>el.insertAdjacentHTML('beforeend', data);</script>"),
+            ("document.write(", "<script>document.write('<p>hi</p>');</script>"),
+            ("eval(", "<script>eval('1 + 1');</script>"),
+            ("eval(", "<script>window.eval('1 + 1');</script>"),
+            ("new Function(", "<script>const fn = new Function('return 1');</script>"),
+            ("javascript:", "<script>const url = 'javascript:alert(1)';</script>"),
+        ]
+        for expected_label, snippet in unsafe_snippets:
+            with self.subTest(snippet=snippet):
+                html_bad = VALID_HTML.replace("</body>", f"{snippet}\n</body>")
+                report = vo.verify_output(html_bad, VALID_DESIGN)
+                self.assertFalse(report.ok)
+                self.assertTrue(
+                    any(expected_label in err for err in report.errors),
+                    msg=f"Expected {expected_label} in errors, got: {report.errors}",
+                )
+
+        # Inline HTML event handlers (onclick=, onerror=, onload=, onmouseover=)
+        for handler_attr in ('onclick="doIt()"', 'onerror="alert(1)"', 'onload="init()"', 'onmouseover="x()"'):
+            with self.subTest(handler_attr=handler_attr):
+                html_evt = VALID_HTML.replace(
+                    '<div id="toast-region" aria-live="polite"></div>',
+                    f'<div id="toast-region" aria-live="polite" {handler_attr}></div>',
+                )
+                report_evt = vo.verify_output(html_evt, VALID_DESIGN)
+                self.assertFalse(report_evt.ok)
+                self.assertTrue(any("event handler inline" in err for err in report_evt.errors))
+
+        # javascript: URLs in HTML attributes and CSS
+        js_url_cases = [
+            VALID_HTML.replace('<a href="#facade">', '<a href="javascript:alert(1)">'),
+            VALID_HTML.replace('<a href="#facade">', '<a href="  JaVaScRiPt:alert(1)">'),
+            VALID_HTML.replace("</main>", '<form action="javascript:void(0)"></form></main>'),
+            VALID_HTML.replace(".btn {", ".btn { background-image: url('javascript:alert(1)');"),
+            VALID_HTML.replace("/* Comment", '@import "javascript:alert(1)";\n    /* Comment'),
+        ]
+        for case_html in js_url_cases:
+            with self.subTest(case_html=case_html[:120]):
+                report_js_url = vo.verify_output(case_html, VALID_DESIGN)
+                self.assertFalse(report_js_url.ok)
+                self.assertTrue(
+                    any("javascript:" in err for err in report_js_url.errors),
+                    msg=f"Expected javascript: error, got: {report_js_url.errors}",
+                )
+
+    def test_disallowed_external_urls_in_script_iframe_and_css_import(self) -> None:
+        # <script src> disallowed (even Google Fonts host must not be loaded via <script>)
+        for script_url in ("https://cdn.example.com/app.js", "https://fonts.googleapis.com/css2?family=Inter"):
+            html_script = VALID_HTML.replace("</body>", f'<script src="{script_url}"></script></body>')
+            report_script = vo.verify_output(html_script, VALID_DESIGN)
+            self.assertFalse(report_script.ok)
+            self.assertTrue(any("<script src>" in err for err in report_script.errors))
+
+        # <iframe> disallowed
+        html_iframe = VALID_HTML.replace("</main>", '<iframe src="https://evil.example.com/frame"></iframe></main>')
+        report_iframe = vo.verify_output(html_iframe, VALID_DESIGN)
+        self.assertFalse(report_iframe.ok)
+        self.assertTrue(any("<iframe src>" in err for err in report_iframe.errors))
+
+        # CSS @import disallowed for external hosts (both quoted and url() forms)
+        for import_rule in (
+            '@import "https://cdn.example.com/styles.css";',
+            "@import url('https://cdn.example.com/styles.css');",
+            "@import url(//cdn.example.com/styles.css);",
+        ):
+            html_import = VALID_HTML.replace("/* Comment", f"{import_rule}\n    /* Comment")
+            report_import = vo.verify_output(html_import, VALID_DESIGN)
+            self.assertFalse(report_import.ok)
+            self.assertTrue(any("CSS @import" in err for err in report_import.errors))
+
+        # CSS @import for Google Fonts (including semicolon in weights) must still be allowed
+        html_gfont_import = VALID_HTML.replace(
+            "/* Comment",
+            "@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap');\n    /* Comment",
+        )
+        report_gfont = vo.verify_output(html_gfont_import, VALID_DESIGN)
+        self.assertTrue(report_gfont.ok, msg=f"Unexpected errors: {report_gfont.errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

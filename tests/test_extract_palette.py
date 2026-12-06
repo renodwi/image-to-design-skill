@@ -572,6 +572,35 @@ class TestExtractPalette(unittest.TestCase):
         self.assertEqual(tones["#2563EB"], "mid")
         self.assertAlmostEqual(payload["colors"][0]["luminance"], 1.0, places=3)
 
+    def test_decompression_bomb_and_oversized_pixel_limit(self) -> None:
+        img = Image.new("RGB", (20, 20), (255, 255, 255))
+        path = self.tmpdir / "small_for_limit_test.png"
+        img.save(path)
+
+        # Case 1: MAX_INPUT_PIXELS guard rejects oversized images before convert("RGBA")
+        with mock.patch.object(ep, "MAX_INPUT_PIXELS", 100):
+            with self.assertRaises(ValueError) as ctx:
+                ep.extract_palette(str(path), top=4)
+            self.assertIn("decompression bomb", str(ctx.exception).lower())
+
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = ep.main(["--image", str(path), "--top", "4"])
+            self.assertEqual(code, 1)
+            self.assertIn("Error:", stderr.getvalue())
+
+        # Case 2: Pillow Image.DecompressionBombError is caught cleanly and turned into ValueError / exit 1
+        with mock.patch.object(Image, "MAX_IMAGE_PIXELS", 100):
+            with self.assertRaises(ValueError) as ctx_bomb:
+                ep.extract_palette(str(path), top=4)
+            self.assertIn("decompression bomb", str(ctx_bomb.exception).lower())
+
+            stderr_bomb = io.StringIO()
+            with redirect_stderr(stderr_bomb):
+                code_bomb = ep.main(["--image", str(path), "--top", "4"])
+            self.assertEqual(code_bomb, 1)
+            self.assertIn("Error:", stderr_bomb.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

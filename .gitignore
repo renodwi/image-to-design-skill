@@ -1,8 +1,27 @@
+# Python caches & virtual environments
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 .venv/
 venv/
+
+# Environment & secrets
+.env
+.env.*
+
+# Trial / generated design outputs & temporary files
+DESIGN.md
+index.html
+*.tmp
+*.bak
+*.log
+tmp/
+
+# OS metadata
 .DS_Store
 Thumbs.db
