@@ -7,13 +7,13 @@ A deterministic AI coding-agent skill that analyzes a reference image (UI screen
 1. **`DESIGN.md`** — Narrative design system specification (visual archetype, color & WCAG AA contrast audit, typography, spacing/grid, shape/depth, component specs, do/don't rules, and AI-executable handoff rules).
 2. **`index.html`** — Self-contained HTML/CSS/Vanilla JS implementation combining a faithful reconstruction of the reference layout (**Main Composition**) with an interactive **Component Catalog** sharing the exact `:root` CSS custom properties documented in `DESIGN.md`.
 
-> **Language Note:** The internal instructions inside [SKILL.md](./SKILL.md) are written in Indonesian, while the skill explicitly adapts all generated explanations, headings, component catalog UI, and summaries to **match the user's prompt language** (e.g., English, Indonesian, or other languages) while preserving the UI copy seen in the reference image.
+> **Language Note:** All skill instructions, scripts, and documentation are written in English, while the skill explicitly adapts generated explanations, `DESIGN.md` headings, Component Catalog meta-UI, and summaries to **match the user's prompt language** while preserving the UI copy seen in the reference image.
 
 ---
 
 ## Key Capabilities
 
-- **Epistemic Transparency:** Distinguishes `[Teramati]` / `[Observed]` and `[Terukur]` / `[Measured]` values from `[Perkiraan]` / `[Estimated]` and `[Turunan]` / `[Derived]` decisions.
+- **Epistemic Transparency:** Distinguishes `[Observed]` and `[Measured]` values from `[Estimated]` and `[Derived]` decisions.
 - **Deterministic Palette & WCAG AA Tooling:** Includes [scripts/extract_palette.py](./scripts/extract_palette.py) for clustering dominant UI colors (preserving tiny high-contrast CTAs and accents) and verifying WCAG AA contrast (`>= 4.5:1` normal text, `>= 3.0:1` large text / non-text UI) including `color-mix(in srgb, ...)` / semi-transparent blends.
 - **Automated 1:1 & Security Verification:** Includes [scripts/verify_output.py](./scripts/verify_output.py) to validate token sync between `DESIGN.md` and `:root`, forbid raw colors outside `:root`, enforce HTML5 landmark & `aria-live="polite"` accessibility invariants, block disallowed external URLs (only Google Fonts is allowed), and statically catch XSS/unsafe DOM patterns.
 - **100% Local & Offline Scripts:** All scripts run locally without network requests, `subprocess`, `os.system`, or `eval`/`exec`.
@@ -80,7 +80,7 @@ Attach or provide a reference image and prompt your agent, for example:
 - *"Turn this screenshot into a 1:1 synchronized `DESIGN.md` and self-contained `index.html` design system."*
 - *"Extract design tokens from this UI mockup and build an interactive living styleguide in HTML/CSS."*
 - *"Build a full design system (complete component catalog) from these desktop and mobile screenshots."*
-- *"Buatkan `DESIGN.md` dan `index.html` styleguide interaktif dari screenshot UI ini."*
+- *"Reconstruct this dashboard wireframe into semantic HTML/CSS and document its tokens and component rules in `DESIGN.md`."*
 
 ---
 

@@ -101,7 +101,7 @@ def normalize_hex(value: str) -> str:
     """Validate and normalize a 3- or 6-digit HEX color to uppercase #RRGGBB."""
     match = HEX_PATTERN.match(value.strip())
     if not match:
-        raise ValueError(f"Kode HEX tidak valid: '{value}'. Gunakan format #RGB atau #RRGGBB.")
+        raise ValueError(f"Invalid HEX code: '{value}'. Use #RGB or #RRGGBB format.")
     raw = match.group(1).upper()
     if len(raw) == 3:
         raw = "".join(ch * 2 for ch in raw)
@@ -112,21 +112,21 @@ def parse_alpha(value: str) -> float:
     """Parse opacity/mix ratio as percentage ('12%') or unit float ('0.12') in [0.0, 1.0]."""
     cleaned = value.strip()
     if not cleaned:
-        raise ValueError("Nilai opasitas/rasio tidak boleh kosong.")
+        raise ValueError("Opacity/ratio value cannot be empty.")
     is_percent = cleaned.endswith("%")
     num_str = cleaned[:-1].strip() if is_percent else cleaned
     try:
         numeric = float(num_str)
     except ValueError as exc:
         raise ValueError(
-            f"Rasio opasitas/campuran tidak valid: '{value}'. Gunakan persen (mis. 12%) atau desimal (0.12)."
+            f"Invalid opacity/blend ratio: '{value}'. Use percentage (e.g., 12%) or decimal (0.12)."
         ) from exc
     if not math.isfinite(numeric):
-        raise ValueError(f"Rasio opasitas/campuran tidak valid: '{value}'.")
+        raise ValueError(f"Invalid opacity/blend ratio: '{value}'.")
     alpha = numeric / 100.0 if is_percent else numeric
     if alpha < 0.0 or alpha > 1.0:
         raise ValueError(
-            f"Rasio opasitas/campuran di luar rentang 0..1 (0%..100%): '{value}'."
+            f"Opacity/blend ratio out of range 0..1 (0%..100%): '{value}'."
         )
     return alpha
 
@@ -151,7 +151,7 @@ def parse_color_with_alpha(value: str) -> tuple[str, float | None]:
 def blend_srgb(fg_hex: str, alpha: float, bg_hex: str) -> str:
     """Composite an sRGB foreground color at alpha (0..1) over an opaque sRGB background."""
     if not math.isfinite(alpha) or alpha < 0.0 or alpha > 1.0:
-        raise ValueError(f"Alpha harus berada di antara 0.0 dan 1.0 (diterima: {alpha}).")
+        raise ValueError(f"Alpha must be between 0.0 and 1.0 (received: {alpha}).")
     fg_r, fg_g, fg_b = hex_to_rgb(fg_hex)
     bg_r, bg_g, bg_b = hex_to_rgb(bg_hex)
     out_r = max(0, min(255, round(alpha * fg_r + (1.0 - alpha) * bg_r)))
@@ -414,7 +414,7 @@ def _select_top_clusters(
 def _compute_sample_size(width: int, height: int) -> tuple[int, int]:
     """Compute resize dimensions that bound pixels while preserving thin UI strokes on tall screenshots."""
     if width <= 0 or height <= 0:
-        raise ValueError("Dimensi gambar tidak valid.")
+        raise ValueError("Invalid image dimensions.")
     if width <= MAX_IMAGE_DIM and height <= MAX_IMAGE_DIM:
         return width, height
 
@@ -435,13 +435,13 @@ def _compute_sample_size(width: int, height: int) -> tuple[int, int]:
 def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
     """Extract top dominant HEX colors and percentages deterministically."""
     if top < 1 or top > MAX_TOP:
-        raise ValueError(f"--top harus berada di antara 1 dan {MAX_TOP} (diterima: {top}).")
+        raise ValueError(f"--top must be between 1 and {MAX_TOP} (received: {top}).")
 
     try:
         from PIL import Image
     except ImportError as exc:
         raise RuntimeError(
-            "Dependensi 'Pillow' belum terpasang. Pasang terlebih dahulu dengan: pip install pillow"
+            "Dependency 'Pillow' is not installed. Install it first with: pip install pillow"
         ) from exc
 
     try:
@@ -449,13 +449,13 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
             warnings.simplefilter("ignore", Image.DecompressionBombWarning)
             with Image.open(image_path) as img:
                 if img.width <= 0 or img.height <= 0:
-                    raise ValueError("Dimensi gambar tidak valid.")
+                    raise ValueError("Invalid image dimensions.")
                 pixel_count = img.width * img.height
                 if pixel_count > MAX_INPUT_PIXELS:
                     raise ValueError(
-                        f"Dimensi gambar terlalu besar ({img.width}x{img.height} = {pixel_count:,} piksel); "
-                        f"batas aman maksimum adalah {MAX_INPUT_PIXELS:,} piksel (decompression bomb guard). "
-                        "Perkecil resolusi gambar terlebih dahulu."
+                        f"Image dimensions too large ({img.width}x{img.height} = {pixel_count:,} pixels); "
+                        f"maximum safe limit is {MAX_INPUT_PIXELS:,} pixels (decompression bomb guard). "
+                        "Reduce the image resolution first."
                     )
 
                 # Convert to RGBA before downsampling so palette-mode ("P") indexed transparency is preserved
@@ -473,7 +473,7 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
                 pixels = list(raw_pixels)
     except Image.DecompressionBombError as exc:
         raise ValueError(
-            f"Gambar ditolak karena melebihi batas aman ukuran piksel (decompression bomb): {exc}"
+            f"Image rejected because it exceeds the safe pixel size limit (decompression bomb): {exc}"
         ) from exc
 
     # Filter out mostly transparent pixels; fall back to all pixels if image is fully transparent
@@ -483,7 +483,7 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
 
     total_pixels = len(opaque_rgb)
     if total_pixels == 0:
-        raise ValueError("Gambar tidak memiliki piksel untuk dianalisis.")
+        raise ValueError("Image has no pixels to analyze.")
 
     exact_counts = Counter(opaque_rgb)
     if len(exact_counts) <= top:
@@ -538,15 +538,15 @@ def _compute_contrast_data(colors: Iterable[str]) -> dict[str, Any]:
     """Compute structured contrast data for two or more HEX colors."""
     parsed = [parse_color_with_alpha(c) for c in colors]
     if len(parsed) < 2:
-        raise ValueError("--contrast membutuhkan minimal 2 kode HEX.")
+        raise ValueError("--contrast requires at least 2 HEX codes.")
 
     blended: dict[str, Any] | None = None
     if len(parsed) == 2:
         (fg_hex, fg_alpha), (bg_hex, bg_alpha) = parsed[0], parsed[1]
         if bg_alpha is not None and bg_alpha < 1.0:
             raise ValueError(
-                "Warna latar kedua pada --contrast harus solid (tanpa alpha); "
-                "gunakan --blend <fg> <rasio> <bg> untuk menghitung campuran."
+                "The second background color in --contrast must be solid (without alpha); "
+                "use --blend <fg> <ratio> <bg> to compute blends."
             )
         if fg_alpha is not None:
             effective_fg = blend_srgb(fg_hex, fg_alpha, bg_hex)
@@ -562,8 +562,8 @@ def _compute_contrast_data(colors: Iterable[str]) -> dict[str, Any]:
     else:
         if any(alpha is not None for _hex, alpha in parsed):
             raise ValueError(
-                "Mode batch --contrast (>2 warna) hanya menerima HEX solid; "
-                "gunakan 2 argumen (<fg>@<rasio> <bg>) atau --blend untuk warna semi-transparan."
+                "Batch --contrast mode (>2 colors) only accepts solid HEX; "
+                "use 2 arguments (<fg>@<ratio> <bg>) or --blend for semi-transparent colors."
             )
         normalized = [hex_code for hex_code, _alpha in parsed]
         # Preserve input order while deduplicating exact duplicates before pairing
@@ -599,7 +599,7 @@ def _compute_blend_data(
     overlay_hex, overlay_alpha = parse_color_with_alpha(overlay)
     if overlay_alpha is not None:
         raise ValueError(
-            "Tentukan rasio campuran sebagai argumen kedua pada --blend, bukan di dalam kode HEX pertama."
+            "Specify the blend ratio as the second argument to --blend, not inside the first HEX code."
         )
     alpha = parse_alpha(ratio_or_pct)
     base_hex = normalize_hex(base_bg)
@@ -666,21 +666,21 @@ def build_palette_payload(image_path: str, top: int) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Ekstraksi palet warna dominan dari gambar dan kalkulasi rasio kontras WCAG AA."
+        description="Extract dominant color palette from an image and calculate WCAG AA contrast ratios."
     )
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
         "--image",
         metavar="PATH",
-        help="Path file gambar referensi untuk diekstrak warna dominannya.",
+        help="Path to the reference image file to extract dominant colors from.",
     )
     mode_group.add_argument(
         "--contrast",
         nargs="+",
         metavar="HEX",
         help=(
-            "Dua atau lebih kode HEX (mis. --contrast #111827 #FFFFFF) atau "
-            "<hex>@<rasio> atas latar solid (mis. #111827@70%% #FFFFFF) untuk cek kontras WCAG AA."
+            "Two or more HEX codes (e.g., --contrast #111827 #FFFFFF) or "
+            "<hex>@<ratio> over a solid background (e.g., #111827@70%% #FFFFFF) to check WCAG AA contrast."
         ),
     )
     mode_group.add_argument(
@@ -688,26 +688,26 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=3,
         metavar=("FG", "RATIO", "BG"),
         help=(
-            "Hitung warna efektif campuran sRGB / color-mix() di atas latar solid "
-            "(mis. --blend #EF4444 12%% #FFFFFF) beserta rasio kontras WCAG AA."
+            "Calculate the effective sRGB / color-mix() blended color over a solid background "
+            "(e.g., --blend #EF4444 12%% #FFFFFF) along with WCAG AA contrast ratios."
         ),
     )
     parser.add_argument(
         "--top",
         type=int,
         default=8,
-        help=f"Jumlah warna dominan maksimum pada mode --image (1-{MAX_TOP}, default: 8).",
+        help=f"Maximum number of dominant colors in --image mode (1-{MAX_TOP}, default: 8).",
     )
     parser.add_argument(
         "--text",
         nargs="+",
         metavar="HEX",
-        help="Opsional untuk --blend: daftar warna teks yang diuji kontrasnya di atas warna hasil campuran.",
+        help="Optional for --blend: list of text colors whose contrast is tested over the blended color.",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Cetak hasil dalam format JSON terstruktur.",
+        help="Print output in structured JSON format.",
     )
     return parser
 
@@ -718,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.text and not args.blend:
-            raise ValueError("--text hanya dapat digunakan bersama --blend.")
+            raise ValueError("--text can only be used together with --blend.")
 
         if args.image:
             payload = build_palette_payload(args.image, args.top)

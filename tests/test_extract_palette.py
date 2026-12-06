@@ -184,7 +184,7 @@ class TestHexAndContrast(unittest.TestCase):
         self.assertIn("--json", help_out.getvalue())
 
 
-@unittest.skipIf(Image is None, "Pillow tidak tersedia untuk membuat gambar uji sintetis.")
+@unittest.skipIf(Image is None, "Pillow is not available to generate synthetic test images.")
 class TestExtractPalette(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

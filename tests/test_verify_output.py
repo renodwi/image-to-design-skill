@@ -16,17 +16,17 @@ import verify_output as vo  # noqa: E402
 
 VALID_DESIGN = """# DESIGN.md: Sample App
 
-## 3. Warna
-| Token | Nilai | Peran | Kontras (WCAG) | Status |
+## 3. Colors
+| Token | Value | Role | Contrast (WCAG) | Status |
 |---|---|---|---|---|
-| `--color-bg` | `#FFFFFF` | Latar | - | `[Terukur]` |
-| `--color-text` | `#111827` | Teks utama | `17.7:1` | `[Terukur]` |
-| `--color-accent` | `#2563EB` | Aksen | `5.1:1` | `[Terukur]` |
-| `--color-scrim` | `rgba(15, 23, 42, 0.5)` | Overlay | - | `[Turunan]` |
+| `--color-bg` | `#FFFFFF` | Background | - | `[Measured]` |
+| `--color-text` | `#111827` | Primary text | `17.7:1` | `[Measured]` |
+| `--color-accent` | `#2563EB` | Accent | `5.1:1` | `[Measured]` |
+| `--color-scrim` | `rgba(15, 23, 42, 0.5)` | Overlay | - | `[Derived]` |
 """
 
 VALID_HTML = """<!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>Sample App</title>
@@ -50,8 +50,8 @@ VALID_HTML = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <section aria-label="Komposisi Utama">
-    <nav aria-label="Navigasi Aplikasi">
+  <section aria-label="Main Composition">
+    <nav aria-label="Application Navigation">
       <a href="#facade">Home</a>
     </nav>
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
@@ -60,7 +60,7 @@ VALID_HTML = """<!DOCTYPE html>
     </svg>
   </section>
   <main id="catalog">
-    <nav aria-label="Navigasi Katalog Komponen">
+    <nav aria-label="Component Catalog Navigation">
       <a href="#tokens">Tokens</a>
     </nav>
   </main>
@@ -82,7 +82,7 @@ class TestVerifyOutput(unittest.TestCase):
         )
 
     def test_token_sync_mismatch_detected(self) -> None:
-        extra_design = VALID_DESIGN + "| `--color-ghost` | `#000000` | Extra | - | `[Turunan]` |\n"
+        extra_design = VALID_DESIGN + "| `--color-ghost` | `#000000` | Extra | - | `[Derived]` |\n"
         report_extra = vo.verify_output(VALID_HTML, extra_design)
         self.assertFalse(report_extra.ok)
         self.assertTrue(any("--color-ghost" in err for err in report_extra.errors))
@@ -112,8 +112,8 @@ class TestVerifyOutput(unittest.TestCase):
     def test_landmark_main_and_nav_aria_label_rules(self) -> None:
         # Two active <main> fails
         html_two_mains = VALID_HTML.replace(
-            '<section aria-label="Komposisi Utama">',
-            '<main aria-label="Komposisi Utama">',
+            '<section aria-label="Main Composition">',
+            '<main aria-label="Main Composition">',
         ).replace("</section>", "</main>", 1)
         report_two = vo.verify_output(html_two_mains, VALID_DESIGN)
         self.assertFalse(report_two.ok)
@@ -121,26 +121,26 @@ class TestVerifyOutput(unittest.TestCase):
 
         # One active <main> + one <main hidden> passes
         html_hidden_main = VALID_HTML.replace(
-            '<section aria-label="Komposisi Utama">',
-            '<main hidden aria-label="Komposisi Utama">',
+            '<section aria-label="Main Composition">',
+            '<main hidden aria-label="Main Composition">',
         ).replace("</section>", "</main>", 1)
         report_hidden = vo.verify_output(html_hidden_main, VALID_DESIGN)
         self.assertTrue(report_hidden.ok, msg=f"Unexpected errors: {report_hidden.errors}")
 
         # Missing aria-label on <nav> fails
-        html_missing_nav = VALID_HTML.replace('aria-label="Navigasi Aplikasi"', "")
+        html_missing_nav = VALID_HTML.replace('aria-label="Application Navigation"', "")
         report_nav = vo.verify_output(html_missing_nav, VALID_DESIGN)
         self.assertFalse(report_nav.ok)
         self.assertTrue(any("<nav>" in err for err in report_nav.errors))
 
         # Duplicate aria-label on <nav> fails
         html_dup_nav = VALID_HTML.replace(
-            'aria-label="Navigasi Katalog Komponen"',
-            'aria-label="Navigasi Aplikasi"',
+            'aria-label="Component Catalog Navigation"',
+            'aria-label="Application Navigation"',
         )
         report_dup = vo.verify_output(html_dup_nav, VALID_DESIGN)
         self.assertFalse(report_dup.ok)
-        self.assertTrue(any("duplikat" in err for err in report_dup.errors))
+        self.assertTrue(any("duplicate" in err for err in report_dup.errors))
 
     def test_external_urls_and_aria_live_polite(self) -> None:
         html_bad_img = VALID_HTML.replace(
@@ -209,9 +209,9 @@ class TestVerifyOutput(unittest.TestCase):
     def test_cli_flags_in_design_md_not_misclassified_as_missing_css_tokens(self) -> None:
         design_with_cli_flags = (
             VALID_DESIGN
-            + "\n## 12. Instruksi Eksekusi untuk AI Lain\n"
-            + "Ekstrak warna dengan `--image`, cek kontras `--contrast`, campuran `--blend` + `--text`, "
-            + "dan validasi `--design` `--html` `--strict` `--json` (`--top 8`).\n"
+            + "\n## 12. Execution Instructions for Other AI\n"
+            + "Extract colors with `--image`, check contrast `--contrast`, blend `--blend` + `--text`, "
+            + "and validate `--design` `--html` `--strict` `--json` (`--top 8`).\n"
             + "```bash\n"
             + "python scripts/extract_palette.py --image screen.png --top 8 --json\n"
             + "python scripts/verify_output.py --design DESIGN.md --html index.html --strict --full-page\n"
@@ -233,7 +233,7 @@ class TestVerifyOutput(unittest.TestCase):
         self.assertFalse(report_missing_text.ok)
         self.assertTrue(any("--text" in err for err in report_missing_text.errors))
 
-        design_with_text_token = VALID_DESIGN + "| `--text` | `#111827` | Text alias | `17.7:1` | `[Terukur]` |\n"
+        design_with_text_token = VALID_DESIGN + "| `--text` | `#111827` | Text alias | `17.7:1` | `[Measured]` |\n"
         report_synced_text = vo.verify_output(html_with_text_token, design_with_text_token)
         self.assertTrue(report_synced_text.ok, msg=f"Unexpected errors: {report_synced_text.errors}")
 
@@ -241,10 +241,10 @@ class TestVerifyOutput(unittest.TestCase):
         # Safe JS comments and safe DOM APIs must pass
         safe_script = """
         <script>
-          // Hindari innerHTML, outerHTML, insertAdjacentHTML, document.write(, eval(, new Function(
-          /* javascript: dan onclick= dilarang */
+          // Avoid innerHTML, outerHTML, insertAdjacentHTML, document.write(, eval(, new Function(
+          /* javascript: and onclick= are forbidden */
           const node = document.createElement("span");
-          node.textContent = "Aman";
+          node.textContent = "Safe";
           const calc = { evaluate: (x) => x + 1 };
           calc.evaluate(1);
         </script>
@@ -281,7 +281,7 @@ class TestVerifyOutput(unittest.TestCase):
                 )
                 report_evt = vo.verify_output(html_evt, VALID_DESIGN)
                 self.assertFalse(report_evt.ok)
-                self.assertTrue(any("event handler inline" in err for err in report_evt.errors))
+                self.assertTrue(any("inline HTML event handler" in err for err in report_evt.errors))
 
         # javascript: URLs in HTML attributes and CSS
         js_url_cases = [

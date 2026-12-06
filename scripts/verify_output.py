@@ -314,12 +314,12 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
     html_token_set: set[str] = set()
     root_matches = list(ROOT_BLOCK_RE.finditer(all_css))
     if not root_matches:
-        report.errors.append("Tidak ditemukan blok `:root { ... }` pada <style> di index.html.")
+        report.errors.append("No `:root { ... }` block found in <style> in index.html.")
     else:
         for match in root_matches:
             html_token_set.update(TOKEN_DECL_RE.findall(match.group(1)))
         if not html_token_set:
-            report.errors.append("Blok `:root` di index.html tidak mendefinisikan token CSS (`--*`).")
+            report.errors.append("The `:root` block in index.html does not define any CSS tokens (`--*`).")
 
     report.html_tokens = sorted(html_token_set)
 
@@ -331,12 +331,12 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
         extra_in_design = sorted(design_token_set - html_token_set)
         if missing_in_design:
             report.errors.append(
-                "Token di `:root` index.html tidak tercatat di DESIGN.md: "
+                "Tokens in index.html `:root` are not documented in DESIGN.md: "
                 + ", ".join(missing_in_design)
             )
         if extra_in_design:
             report.errors.append(
-                "Token tercatat di DESIGN.md tetapi tidak didefinisikan di `:root` index.html: "
+                "Tokens documented in DESIGN.md are not defined in index.html `:root`: "
                 + ", ".join(extra_in_design)
             )
 
@@ -351,37 +351,37 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
     if raw_colors_found:
         unique_raw = list(dict.fromkeys(raw_colors_found))
         report.errors.append(
-            "Ditemukan warna mentah di aturan CSS di luar `:root`: " + ", ".join(unique_raw)
+            "Raw colors found in CSS rules outside `:root`: " + ", ".join(unique_raw)
         )
 
     # 3. HTML5 & accessibility checks
     if inspector.active_main_count > 1:
         report.errors.append(
-            f"Ditemukan {inspector.active_main_count} elemen `<main>` aktif; "
-            "hanya boleh ada satu `<main>` yang terlihat."
+            f"Found {inspector.active_main_count} active `<main>` elements; "
+            "at most one visible `<main>` is allowed."
         )
     elif inspector.active_main_count == 0:
         report.warnings.append(
-            "Tidak ditemukan elemen `<main>` yang terlihat di index.html."
+            "No visible `<main>` element found in index.html."
         )
 
     seen_nav_labels: set[str] = set()
     for idx, label in enumerate(inspector.nav_labels, start=1):
         if not label:
             report.errors.append(
-                f"Elemen `<nav>` ke-{idx} tidak memiliki `aria-label` yang deskriptif."
+                f"`<nav>` element #{idx} is missing a descriptive `aria-label`."
             )
         else:
             normalized_label = label.casefold()
             if normalized_label in seen_nav_labels:
                 report.errors.append(
-                    f"Elemen `<nav>` memiliki `aria-label` duplikat: '{label}'."
+                    f"`<nav>` element has a duplicate `aria-label`: '{label}'."
                 )
             seen_nav_labels.add(normalized_label)
 
     if not inspector.has_aria_live_polite:
         report.errors.append(
-            "Tidak ditemukan kontainer `aria-live=\"polite\"` pada DOM awal untuk Toast/notifikasi."
+            "No `aria-live=\"polite\"` container found in the initial DOM for Toast/notifications."
         )
 
     # External URL checks (HTML attributes + CSS @import + CSS url())
@@ -416,7 +416,8 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
 
     if disallowed_urls:
         report.errors.append(
-            "Ditemukan URL eksternal selain Google Fonts: " + "; ".join(disallowed_urls)
+            "Disallowed external URLs found (only Google Fonts is permitted): "
+            + "; ".join(disallowed_urls)
         )
 
     # 4. Static XSS / unsafe DOM & JS execution checks
@@ -425,13 +426,13 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
             dict.fromkeys(f"{tag} {attr}=" for tag, attr in inspector.inline_event_handlers)
         )
         report.errors.append(
-            "Ditemukan atribut event handler inline berbahaya di HTML: "
+            "Unsafe inline HTML event handler attributes found: "
             + ", ".join(formatted_handlers)
         )
 
     if js_url_findings:
         report.errors.append(
-            "Ditemukan URL `javascript:` berbahaya: "
+            "Unsafe `javascript:` URLs found: "
             + "; ".join(dict.fromkeys(js_url_findings))
         )
 
@@ -445,7 +446,7 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
     if unsafe_js_hits:
         unique_hits = list(dict.fromkeys(unsafe_js_hits))
         report.errors.append(
-            "Ditemukan pola JS/DOM berisiko XSS atau eksekusi kode dinamis: "
+            "Potentially unsafe XSS or dynamic JS/DOM execution patterns found: "
             + ", ".join(unique_hits)
         )
 
@@ -453,8 +454,8 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
     combined_css = "\n".join([all_css, *inspector.inline_styles])
     if OVERFLOW_HIDDEN_RE.search(combined_css) and POSITION_STICKY_RE.search(combined_css):
         report.warnings.append(
-            "Ditemukan `overflow: hidden` bersamaan dengan `position: sticky`; "
-            "pastikan `overflow: hidden` tidak membungkus elemen sticky (gunakan `overflow: clip`)."
+            "Found `overflow: hidden` co-occurring with `position: sticky`; "
+            "ensure `overflow: hidden` does not wrap any sticky element (use `overflow: clip` instead)."
         )
 
     return report
@@ -462,28 +463,28 @@ def verify_output(html_text: str, design_text: str | None = None) -> Verificatio
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Validator deterministik sinkronisasi token, CSS, aksesibilitas, dan URL untuk DESIGN.md & index.html."
+        description="Deterministic validator for token synchronization, CSS, accessibility, and URLs in DESIGN.md & index.html."
     )
     parser.add_argument(
         "--html",
         required=True,
         metavar="PATH",
-        help="Path ke file index.html yang akan divalidasi.",
+        help="Path to the index.html file to validate.",
     )
     parser.add_argument(
         "--design",
         metavar="PATH",
-        help="Opsional: path ke file DESIGN.md untuk memverifikasi sinkronisasi token 1:1.",
+        help="Optional: path to the DESIGN.md file to verify 1:1 token synchronization.",
     )
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Perlakukan peringatan (warning) sebagai kegagalan (exit code 1).",
+        help="Treat warnings as failures (exit code 1).",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Cetak hasil validasi dalam format JSON.",
+        help="Print validation results in JSON format.",
     )
     return parser
 
