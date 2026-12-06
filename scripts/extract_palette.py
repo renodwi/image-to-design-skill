@@ -4,8 +4,10 @@
 Modes:
   1. Image palette extraction:
      python scripts/extract_palette.py --image path/to/ui.png --top 8
-  2. WCAG contrast ratio check (2 or more HEX colors):
+  2. WCAG contrast ratio check (2 or more HEX colors, or fg@alpha over opaque bg):
      python scripts/extract_palette.py --contrast "#111827" "#FFFFFF"
+  3. Semi-transparent / color-mix() blend contrast check (100% stdlib):
+     python scripts/extract_palette.py --blend "#EF4444" 12% "#FFFFFF" --text "#991B1B"
 """
 
 from __future__ import annotations
@@ -15,23 +17,33 @@ from collections import Counter
 import colorsys
 from dataclasses import dataclass
 import itertools
+import json
 import math
 import re
 import sys
-from typing import Iterable
+from typing import Any, Iterable
 
 HEX_PATTERN = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+HEX_ALPHA_PATTERN = re.compile(r"^#?([0-9a-fA-F]{4}|[0-9a-fA-F]{8})$")
 MAX_TOP = 256
 MAX_IMAGE_DIM = 400
+MAX_SAMPLE_PIXELS = MAX_IMAGE_DIM * MAX_IMAGE_DIM
+MIN_SHORT_DIM = 240
+MAX_LONG_DIM = 2000
 FINE_BIN_THRESHOLD = 1500
 MERGE_DELTA_E = 7.0
 DIVERSITY_DELTA_E = 14.0
 ACCENT_DISTINCT_DELTA_E = 18.0
 MIN_ACCENT_CHROMA = 25.0
 MIN_ACCENT_SATURATION = 0.35
+MUTED_ACCENT_CHROMA = 14.0
+MUTED_ACCENT_SATURATION = 0.18
+MUTED_ACCENT_CONTRAST = 3.0
+MONOCHROME_ACCENT_CONTRAST = 4.5
 MIN_ACCENT_RATIO = 0.001
 MIN_ACCENT_PIXELS = 3
 FLAT_PEAK_RATIO = 0.65
+COARSE_FLAT_PEAK_RATIO = 0.45
 MAJOR_SOLID_RATIO = 0.05
 
 
@@ -41,8 +53,10 @@ class _ColorCluster:
     lab: tuple[float, float, float]
     count: int
     rep_count: int
+    bin_count: int
     chroma: float
     saturation: float
+    luminance: float
 
 
 def _rgb_to_lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
@@ -92,6 +106,58 @@ def normalize_hex(value: str) -> str:
     return f"#{raw}"
 
 
+def parse_alpha(value: str) -> float:
+    """Parse opacity/mix ratio as percentage ('12%') or unit float ('0.12') in [0.0, 1.0]."""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Nilai opasitas/rasio tidak boleh kosong.")
+    is_percent = cleaned.endswith("%")
+    num_str = cleaned[:-1].strip() if is_percent else cleaned
+    try:
+        numeric = float(num_str)
+    except ValueError as exc:
+        raise ValueError(
+            f"Rasio opasitas/campuran tidak valid: '{value}'. Gunakan persen (mis. 12%) atau desimal (0.12)."
+        ) from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"Rasio opasitas/campuran tidak valid: '{value}'.")
+    alpha = numeric / 100.0 if is_percent else numeric
+    if alpha < 0.0 or alpha > 1.0:
+        raise ValueError(
+            f"Rasio opasitas/campuran di luar rentang 0..1 (0%..100%): '{value}'."
+        )
+    return alpha
+
+
+def parse_color_with_alpha(value: str) -> tuple[str, float | None]:
+    """Parse '#RRGGBB', '#RRGGBBAA'/'#RGBA', or '<hex>@<alpha_or_pct>'."""
+    cleaned = value.strip()
+    if "@" in cleaned:
+        hex_part, alpha_part = cleaned.split("@", 1)
+        return normalize_hex(hex_part), parse_alpha(alpha_part)
+
+    alpha_match = HEX_ALPHA_PATTERN.match(cleaned)
+    if alpha_match:
+        raw = alpha_match.group(1).upper()
+        if len(raw) == 4:
+            raw = "".join(ch * 2 for ch in raw)
+        return f"#{raw[:6]}", int(raw[6:8], 16) / 255.0
+
+    return normalize_hex(cleaned), None
+
+
+def blend_srgb(fg_hex: str, alpha: float, bg_hex: str) -> str:
+    """Composite an sRGB foreground color at alpha (0..1) over an opaque sRGB background."""
+    if not math.isfinite(alpha) or alpha < 0.0 or alpha > 1.0:
+        raise ValueError(f"Alpha harus berada di antara 0.0 dan 1.0 (diterima: {alpha}).")
+    fg_r, fg_g, fg_b = hex_to_rgb(fg_hex)
+    bg_r, bg_g, bg_b = hex_to_rgb(bg_hex)
+    out_r = max(0, min(255, round(alpha * fg_r + (1.0 - alpha) * bg_r)))
+    out_g = max(0, min(255, round(alpha * fg_g + (1.0 - alpha) * bg_g)))
+    out_b = max(0, min(255, round(alpha * fg_b + (1.0 - alpha) * bg_b)))
+    return rgb_to_hex((out_r, out_g, out_b))
+
+
 def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     """Convert normalized #RRGGBB string to (r, g, b) integers in 0..255."""
     cleaned = normalize_hex(hex_color).lstrip("#")
@@ -128,6 +194,15 @@ def contrast_ratio(hex_a: str, hex_b: str) -> float:
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def classify_luminance(luminance: float) -> str:
+    """Classify WCAG relative luminance into 'dark', 'mid', or 'light'."""
+    if luminance < 0.15:
+        return "dark"
+    if luminance < 0.55:
+        return "mid"
+    return "light"
+
+
 def evaluate_wcag_aa(ratio: float) -> tuple[bool, bool]:
     """Return (passes_normal_text, passes_large_or_ui) for WCAG AA."""
     return ratio >= 4.5, ratio >= 3.0
@@ -135,9 +210,10 @@ def evaluate_wcag_aa(ratio: float) -> tuple[bool, bool]:
 
 def _build_candidates(
     exact_counts: Counter[tuple[int, int, int]],
-) -> list[tuple[int, tuple[int, int, int], int]]:
-    """Build (peak_count, rep_rgb, total_count) candidates preserving exact solid peaks."""
-    if len(exact_counts) <= FINE_BIN_THRESHOLD:
+) -> tuple[list[tuple[int, tuple[int, int, int], int]], bool]:
+    """Build (peak_count, rep_rgb, bin_count) candidates preserving exact solid peaks."""
+    is_coarse = len(exact_counts) > FINE_BIN_THRESHOLD
+    if not is_coarse:
         candidates = [(count, rgb, count) for rgb, count in exact_counts.items()]
     else:
         bins: dict[tuple[int, int, int], list[tuple[tuple[int, int, int], int]]] = {}
@@ -148,19 +224,23 @@ def _build_candidates(
         candidates = []
         for members in bins.values():
             total_bin = sum(count for _rgb, count in members)
-            rep_rgb, rep_count = max(members, key=lambda item: (item[1], (-item[0][0], -item[0][1], -item[0][2])))
+            rep_rgb, rep_count = max(
+                members, key=lambda item: (item[1], (-item[0][0], -item[0][1], -item[0][2]))
+            )
             candidates.append((rep_count, rep_rgb, total_bin))
 
     candidates.sort(key=lambda item: (-item[0], -item[2], item[1]))
-    return candidates
+    return candidates, is_coarse
 
 
-def _cluster_colors(exact_counts: Counter[tuple[int, int, int]]) -> list[_ColorCluster]:
+def _cluster_colors(
+    exact_counts: Counter[tuple[int, int, int]],
+) -> tuple[list[_ColorCluster], bool]:
     """Merge perceptually close shades while anchoring clusters to exact flat peaks."""
-    candidates = _build_candidates(exact_counts)
+    candidates, is_coarse = _build_candidates(exact_counts)
     clusters: list[_ColorCluster] = []
 
-    for rep_count, rgb, count in candidates:
+    for rep_count, rgb, bin_count in candidates:
         lab = _rgb_to_lab(rgb)
         best_cluster: _ColorCluster | None = None
         best_dist = MERGE_DELTA_E + 1.0
@@ -172,43 +252,75 @@ def _cluster_colors(exact_counts: Counter[tuple[int, int, int]]) -> list[_ColorC
                 best_cluster = cluster
 
         if best_cluster is not None:
-            best_cluster.count += count
+            best_cluster.count += bin_count
         else:
             clusters.append(
                 _ColorCluster(
                     rep_rgb=rgb,
                     lab=lab,
-                    count=count,
+                    count=bin_count,
                     rep_count=rep_count,
+                    bin_count=bin_count,
                     chroma=math.hypot(lab[1], lab[2]),
                     saturation=_hsl_saturation(rgb),
+                    luminance=relative_luminance(rgb),
                 )
             )
 
     clusters.sort(key=lambda c: (-c.count, c.rep_rgb))
-    return clusters
+    return clusters, is_coarse
 
 
 def _select_top_clusters(
-    clusters: list[_ColorCluster], top: int, total_pixels: int
+    clusters: list[_ColorCluster],
+    top: int,
+    total_pixels: int,
+    is_coarse: bool = False,
 ) -> list[_ColorCluster]:
     """Select top clusters balancing dominance, gradient deduplication, and small accents."""
     if len(clusters) <= top:
         return sorted(clusters, key=lambda c: (-c.count, rgb_to_hex(c.rep_rgb)))
 
     min_accent_pixels = max(MIN_ACCENT_PIXELS, int(total_pixels * MIN_ACCENT_RATIO))
+    base_luminance = clusters[0].luminance
+
+    def contrast_vs_base(cluster: _ColorCluster) -> float:
+        lighter = max(cluster.luminance, base_luminance)
+        darker = min(cluster.luminance, base_luminance)
+        return (lighter + 0.05) / (darker + 0.05)
 
     def is_flat_solid(cluster: _ColorCluster) -> bool:
+        if is_coarse:
+            return (
+                (cluster.bin_count / cluster.count) >= COARSE_FLAT_PEAK_RATIO
+                and cluster.bin_count >= 2
+            )
         return (cluster.rep_count / cluster.count) >= FLAT_PEAK_RATIO and cluster.rep_count >= 2
 
     def is_major_flat(cluster: _ColorCluster) -> bool:
         return is_flat_solid(cluster) and (cluster.count / total_pixels) >= 0.01
 
-    def is_qualifying_accent(cluster: _ColorCluster) -> bool:
+    def is_chromatic_accent(cluster: _ColorCluster) -> bool:
         return (
-            cluster.count >= min_accent_pixels
-            and cluster.chroma >= MIN_ACCENT_CHROMA
+            cluster.chroma >= MIN_ACCENT_CHROMA
             and cluster.saturation >= MIN_ACCENT_SATURATION
+        )
+
+    def is_muted_accent(cluster: _ColorCluster) -> bool:
+        return (
+            cluster.chroma >= MUTED_ACCENT_CHROMA
+            and cluster.saturation >= MUTED_ACCENT_SATURATION
+            and contrast_vs_base(cluster) >= MUTED_ACCENT_CONTRAST
+        )
+
+    def is_monochrome_accent(cluster: _ColorCluster) -> bool:
+        return is_flat_solid(cluster) and contrast_vs_base(cluster) >= MONOCHROME_ACCENT_CONTRAST
+
+    def is_qualifying_accent(cluster: _ColorCluster) -> bool:
+        return cluster.count >= min_accent_pixels and (
+            is_chromatic_accent(cluster)
+            or is_muted_accent(cluster)
+            or is_monochrome_accent(cluster)
         )
 
     selected: list[tuple[int, _ColorCluster]] = []
@@ -224,7 +336,7 @@ def _select_top_clusters(
             if len(selected) == top:
                 break
 
-    # Pass 2: ensure small chromatic UI accents (e.g. 0.5%-2% CTA buttons) are preserved
+    # Pass 2: ensure small UI accents (chromatic, muted editorial, or high-contrast monochrome CTAs)
     if top >= 3:
         accent_quota = max(1, top // 3)
         accent_candidates = [
@@ -233,7 +345,13 @@ def _select_top_clusters(
             if idx not in selected_ids and is_qualifying_accent(cluster)
         ]
         accent_candidates.sort(
-            key=lambda item: (not is_flat_solid(item[1]), -item[1].count, item[1].rep_rgb)
+            key=lambda item: (
+                not is_flat_solid(item[1]),
+                not is_chromatic_accent(item[1]),
+                not is_muted_accent(item[1]),
+                -item[1].count,
+                item[1].rep_rgb,
+            )
         )
 
         promoted = 0
@@ -291,6 +409,27 @@ def _select_top_clusters(
     return chosen_clusters
 
 
+def _compute_sample_size(width: int, height: int) -> tuple[int, int]:
+    """Compute resize dimensions that bound pixels while preserving thin UI strokes on tall screenshots."""
+    if width <= 0 or height <= 0:
+        raise ValueError("Dimensi gambar tidak valid.")
+    if width <= MAX_IMAGE_DIM and height <= MAX_IMAGE_DIM:
+        return width, height
+
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if width * height <= MAX_SAMPLE_PIXELS and long_side <= MAX_LONG_DIM:
+        return width, height
+
+    scale = math.sqrt(MAX_SAMPLE_PIXELS / (width * height))
+    target_short = min(short_side, MIN_SHORT_DIM)
+    if short_side * scale < target_short:
+        scale = target_short / short_side
+
+    scale = min(scale, MAX_LONG_DIM / long_side, 1.0)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
 def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
     """Extract top dominant HEX colors and percentages deterministically."""
     if top < 1 or top > MAX_TOP:
@@ -306,9 +445,10 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
     with Image.open(image_path) as img:
         # Convert to RGBA before downsampling so palette-mode ("P") indexed transparency is preserved
         rgba = img.convert("RGBA")
-        # Downsample deterministically without inventing interpolated colors
-        if rgba.width > MAX_IMAGE_DIM or rgba.height > MAX_IMAGE_DIM:
-            rgba.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), Image.Resampling.NEAREST)
+        # Downsample deterministically without inventing interpolated colors, preserving short-side strokes
+        target_size = _compute_sample_size(rgba.width, rgba.height)
+        if target_size != (rgba.width, rgba.height):
+            rgba = rgba.resize(target_size, Image.Resampling.NEAREST)
 
         raw_pixels = (
             rgba.get_flattened_data()
@@ -334,24 +474,79 @@ def extract_palette(image_path: str, top: int) -> list[tuple[str, float, int]]:
             for rgb, count in sorted_items
         ]
 
-    clusters = _cluster_colors(exact_counts)
-    selected = _select_top_clusters(clusters, top, total_pixels)
+    clusters, is_coarse = _cluster_colors(exact_counts)
+    selected = _select_top_clusters(clusters, top, total_pixels, is_coarse=is_coarse)
     return [
         (rgb_to_hex(cluster.rep_rgb), (cluster.count / total_pixels) * 100.0, cluster.count)
         for cluster in selected
     ]
 
 
-def format_contrast_report(colors: Iterable[str]) -> str:
-    """Format contrast check output for two or more HEX colors."""
-    normalized = [normalize_hex(c) for c in colors]
-    if len(normalized) < 2:
+def _evaluate_pairs(pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Evaluate WCAG AA contrast metrics for (fg, bg) HEX pairs."""
+    results: list[dict[str, Any]] = []
+    for fg, bg in pairs:
+        ratio = contrast_ratio(fg, bg)
+        aa_normal, aa_large = evaluate_wcag_aa(ratio)
+        results.append(
+            {
+                "fg": fg,
+                "bg": bg,
+                "ratio": round(ratio, 4),
+                "aa_normal": aa_normal,
+                "aa_large": aa_large,
+            }
+        )
+    return results
+
+
+def _format_contrast_pairs(pairs: list[tuple[str, str]]) -> list[str]:
+    """Format WCAG AA contrast lines for one or more (fg, bg) HEX pairs."""
+    evaluated = _evaluate_pairs(pairs)
+    lines = [f"WCAG AA Contrast Check ({len(evaluated)} pair{'s' if len(evaluated) > 1 else ''}):"]
+    for item in evaluated:
+        normal_status = "PASS" if item["aa_normal"] else "FAIL"
+        large_status = "PASS" if item["aa_large"] else "FAIL"
+        lines.append(
+            f"  {item['fg']} vs {item['bg']} -> {item['ratio']:.2f}:1 | "
+            f"AA Normal (>=4.5:1): {normal_status} | "
+            f"AA Large/UI (>=3.0:1): {large_status}"
+        )
+    return lines
+
+
+def _compute_contrast_data(colors: Iterable[str]) -> dict[str, Any]:
+    """Compute structured contrast data for two or more HEX colors."""
+    parsed = [parse_color_with_alpha(c) for c in colors]
+    if len(parsed) < 2:
         raise ValueError("--contrast membutuhkan minimal 2 kode HEX.")
 
-    lines: list[str] = []
-    if len(normalized) == 2:
-        pairs = [(normalized[0], normalized[1])]
+    blended: dict[str, Any] | None = None
+    if len(parsed) == 2:
+        (fg_hex, fg_alpha), (bg_hex, bg_alpha) = parsed[0], parsed[1]
+        if bg_alpha is not None and bg_alpha < 1.0:
+            raise ValueError(
+                "Warna latar kedua pada --contrast harus solid (tanpa alpha); "
+                "gunakan --blend <fg> <rasio> <bg> untuk menghitung campuran."
+            )
+        if fg_alpha is not None:
+            effective_fg = blend_srgb(fg_hex, fg_alpha, bg_hex)
+            blended = {
+                "fg": fg_hex,
+                "alpha": round(fg_alpha, 6),
+                "bg": bg_hex,
+                "effective": effective_fg,
+            }
+            pairs = [(effective_fg, bg_hex)]
+        else:
+            pairs = [(fg_hex, bg_hex)]
     else:
+        if any(alpha is not None for _hex, alpha in parsed):
+            raise ValueError(
+                "Mode batch --contrast (>2 warna) hanya menerima HEX solid; "
+                "gunakan 2 argumen (<fg>@<rasio> <bg>) atau --blend untuk warna semi-transparan."
+            )
+        normalized = [hex_code for hex_code, _alpha in parsed]
         # Preserve input order while deduplicating exact duplicates before pairing
         unique_colors = list(dict.fromkeys(normalized))
         if len(unique_colors) < 2:
@@ -359,18 +554,95 @@ def format_contrast_report(colors: Iterable[str]) -> str:
         else:
             pairs = list(itertools.combinations(unique_colors, 2))
 
-    lines.append(f"WCAG AA Contrast Check ({len(pairs)} pair{'s' if len(pairs) > 1 else ''}):")
-    for fg, bg in pairs:
-        ratio = contrast_ratio(fg, bg)
-        aa_normal, aa_large = evaluate_wcag_aa(ratio)
-        normal_status = "PASS" if aa_normal else "FAIL"
-        large_status = "PASS" if aa_large else "FAIL"
+    return {"blended": blended, "pairs": _evaluate_pairs(pairs)}
+
+
+def format_contrast_report(colors: Iterable[str]) -> str:
+    """Format contrast check output for two or more HEX colors (or fg@alpha over opaque bg)."""
+    data = _compute_contrast_data(colors)
+    lines: list[str] = []
+    if data["blended"] is not None:
+        b = data["blended"]
         lines.append(
-            f"  {fg} vs {bg} -> {ratio:.2f}:1 | "
-            f"AA Normal (>=4.5:1): {normal_status} | "
-            f"AA Large/UI (>=3.0:1): {large_status}"
+            f"Blended: {b['fg']} @ {b['alpha'] * 100:.1f}% over {b['bg']} -> {b['effective']}"
         )
+    lines.extend(_format_contrast_pairs([(p["fg"], p["bg"]) for p in data["pairs"]]))
     return "\n".join(lines)
+
+
+def _compute_blend_data(
+    overlay: str,
+    ratio_or_pct: str,
+    base_bg: str,
+    text_colors: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Compute structured sRGB blend and WCAG AA contrast data."""
+    overlay_hex, overlay_alpha = parse_color_with_alpha(overlay)
+    if overlay_alpha is not None:
+        raise ValueError(
+            "Tentukan rasio campuran sebagai argumen kedua pada --blend, bukan di dalam kode HEX pertama."
+        )
+    alpha = parse_alpha(ratio_or_pct)
+    base_hex = normalize_hex(base_bg)
+    effective = blend_srgb(overlay_hex, alpha, base_hex)
+
+    text_list = list(text_colors) if text_colors else []
+    if text_list:
+        pairs: list[tuple[str, str]] = []
+        for text_item in text_list:
+            text_hex, text_alpha = parse_color_with_alpha(text_item)
+            resolved_text = (
+                blend_srgb(text_hex, text_alpha, effective)
+                if text_alpha is not None
+                else text_hex
+            )
+            pairs.append((resolved_text, effective))
+    else:
+        pairs = [(effective, base_hex)]
+
+    return {
+        "blended": {
+            "fg": overlay_hex,
+            "alpha": round(alpha, 6),
+            "bg": base_hex,
+            "effective": effective,
+        },
+        "pairs": _evaluate_pairs(pairs),
+    }
+
+
+def format_blend_report(
+    overlay: str,
+    ratio_or_pct: str,
+    base_bg: str,
+    text_colors: Iterable[str] | None = None,
+) -> str:
+    """Compute effective sRGB blend over base_bg and check WCAG AA contrast."""
+    data = _compute_blend_data(overlay, ratio_or_pct, base_bg, text_colors)
+    b = data["blended"]
+    lines = [
+        f"Blended: {b['fg']} @ {b['alpha'] * 100:.1f}% over {b['bg']} -> {b['effective']}"
+    ]
+    lines.extend(_format_contrast_pairs([(p["fg"], p["bg"]) for p in data["pairs"]]))
+    return "\n".join(lines)
+
+
+def build_palette_payload(image_path: str, top: int) -> dict[str, Any]:
+    """Build structured palette payload including relative luminance and tone metadata."""
+    palette = extract_palette(image_path, top)
+    colors: list[dict[str, Any]] = []
+    for hex_code, pct, count in palette:
+        lum = relative_luminance(hex_to_rgb(hex_code))
+        colors.append(
+            {
+                "hex": hex_code,
+                "percentage": round(pct, 4),
+                "pixels": count,
+                "luminance": round(lum, 4),
+                "tone": classify_luminance(lum),
+            }
+        )
+    return {"image": image_path, "top": len(colors), "colors": colors}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -387,13 +659,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--contrast",
         nargs="+",
         metavar="HEX",
-        help="Dua atau lebih kode HEX (mis. --contrast #111827 #FFFFFF) untuk cek kontras WCAG AA.",
+        help=(
+            "Dua atau lebih kode HEX (mis. --contrast #111827 #FFFFFF) atau "
+            "<hex>@<rasio> atas latar solid (mis. #111827@70%% #FFFFFF) untuk cek kontras WCAG AA."
+        ),
+    )
+    mode_group.add_argument(
+        "--blend",
+        nargs=3,
+        metavar=("FG", "RATIO", "BG"),
+        help=(
+            "Hitung warna efektif campuran sRGB / color-mix() di atas latar solid "
+            "(mis. --blend #EF4444 12%% #FFFFFF) beserta rasio kontras WCAG AA."
+        ),
     )
     parser.add_argument(
         "--top",
         type=int,
         default=8,
         help=f"Jumlah warna dominan maksimum pada mode --image (1-{MAX_TOP}, default: 8).",
+    )
+    parser.add_argument(
+        "--text",
+        nargs="+",
+        metavar="HEX",
+        help="Opsional untuk --blend: daftar warna teks yang diuji kontrasnya di atas warna hasil campuran.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Cetak hasil dalam format JSON terstruktur.",
     )
     return parser
 
@@ -403,15 +698,35 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.text and not args.blend:
+            raise ValueError("--text hanya dapat digunakan bersama --blend.")
+
         if args.image:
-            palette = extract_palette(args.image, args.top)
-            print(f"Palette ({args.image}, top {len(palette)}):")
-            for idx, (hex_code, pct, count) in enumerate(palette, start=1):
-                print(f"  {idx:>2}. {hex_code}  {pct:6.2f}%  ({count} px)")
+            payload = build_palette_payload(args.image, args.top)
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Palette ({payload['image']}, top {payload['top']}):")
+                for idx, entry in enumerate(payload["colors"], start=1):
+                    print(
+                        f"  {idx:>2}. {entry['hex']}  {entry['percentage']:6.2f}%  "
+                        f"({entry['pixels']} px)  [L={entry['luminance']:.3f} {entry['tone']}]"
+                    )
             return 0
 
         if args.contrast:
-            print(format_contrast_report(args.contrast))
+            if args.json:
+                print(json.dumps(_compute_contrast_data(args.contrast), indent=2))
+            else:
+                print(format_contrast_report(args.contrast))
+            return 0
+
+        if args.blend:
+            fg, ratio_or_pct, bg = args.blend
+            if args.json:
+                print(json.dumps(_compute_blend_data(fg, ratio_or_pct, bg, args.text), indent=2))
+            else:
+                print(format_blend_report(fg, ratio_or_pct, bg, args.text))
             return 0
     except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

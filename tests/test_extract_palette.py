@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import tempfile
@@ -86,6 +87,101 @@ class TestHexAndContrast(unittest.TestCase):
                 exit_code = ep.main(["--contrast", "#111827", "#FFFFFF"])
         self.assertEqual(exit_code, 0)
         self.assertIn("WCAG AA Contrast Check (1 pair):", stdout.getvalue())
+
+    def test_parse_alpha_and_blend_srgb(self) -> None:
+        self.assertAlmostEqual(ep.parse_alpha("12%"), 0.12, places=6)
+        self.assertAlmostEqual(ep.parse_alpha("0.5"), 0.5, places=6)
+        self.assertAlmostEqual(ep.parse_alpha("0%"), 0.0, places=6)
+        self.assertAlmostEqual(ep.parse_alpha("1"), 1.0, places=6)
+
+        for bad in ["", " ", "120%", "-5%", "1.5", "-0.1", "abc", "nan", "inf"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ep.parse_alpha(bad)
+
+        # 50% black over white -> #808080 (round(127.5) = 128)
+        self.assertEqual(ep.blend_srgb("#000000", 0.5, "#FFFFFF"), "#808080")
+        # 12% #EF4444 (239, 68, 68) over #FFFFFF (255, 255, 255) -> (253, 233, 233) = #FDE9E9
+        self.assertEqual(ep.blend_srgb("#EF4444", 0.12, "#FFFFFF"), "#FDE9E9")
+        self.assertEqual(ep.blend_srgb("#EF4444", 0.0, "#FFFFFF"), "#FFFFFF")
+        self.assertEqual(ep.blend_srgb("#EF4444", 1.0, "#FFFFFF"), "#EF4444")
+
+    def test_contrast_with_alpha_and_blend_cli_without_pillow(self) -> None:
+        # fg@pct and #RRGGBBAA in --contrast
+        report_pct = ep.format_contrast_report(["#000000@60%", "#FFFFFF"])
+        self.assertIn("Blended: #000000 @ 60.0% over #FFFFFF -> #666666", report_pct)
+        self.assertIn("#666666 vs #FFFFFF", report_pct)
+        self.assertIn("AA Normal (>=4.5:1): PASS", report_pct)
+
+        report_hex8 = ep.format_contrast_report(["#00000080", "#FFFFFF"])
+        self.assertIn("#7F7F7F vs #FFFFFF", report_hex8)
+
+        report_half = ep.format_contrast_report(["#000000@50%", "#FFFFFF"])
+        self.assertIn("#808080 vs #FFFFFF", report_half)
+
+        # Error when second color has alpha in --contrast or alpha used in batch >2
+        with self.assertRaises(ValueError):
+            ep.format_contrast_report(["#111827", "#EF4444@12%"])
+        with self.assertRaises(ValueError):
+            ep.format_contrast_report(["#111827@80%", "#FFFFFF", "#3B82F6"])
+
+        # --blend works 100% without Pillow, both with and without --text
+        stdout = io.StringIO()
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            with redirect_stdout(stdout):
+                exit_code = ep.main(
+                    ["--blend", "#EF4444", "12%", "#FFFFFF", "--text", "#991B1B", "#EF4444"]
+                )
+        self.assertEqual(exit_code, 0)
+        out = stdout.getvalue()
+        self.assertIn("Blended: #EF4444 @ 12.0% over #FFFFFF -> #FDE9E9", out)
+        self.assertIn("WCAG AA Contrast Check (2 pairs):", out)
+        self.assertIn("#991B1B vs #FDE9E9", out)
+        self.assertIn("AA Normal (>=4.5:1): PASS", out)
+        self.assertIn("#EF4444 vs #FDE9E9", out)
+        self.assertIn("AA Normal (>=4.5:1): FAIL", out)
+
+        # --text without --blend fails cleanly
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code = ep.main(["--contrast", "#111827", "#FFFFFF", "--text", "#111827"])
+        self.assertEqual(code, 1)
+        self.assertIn("Error:", stderr.getvalue())
+
+    def test_contrast_and_blend_json_output_without_pillow(self) -> None:
+        self.assertEqual(ep.classify_luminance(0.01), "dark")
+        self.assertEqual(ep.classify_luminance(0.25), "mid")
+        self.assertEqual(ep.classify_luminance(0.85), "light")
+
+        stdout_contrast = io.StringIO()
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            with redirect_stdout(stdout_contrast):
+                code_c = ep.main(["--contrast", "#111827", "#FFFFFF", "--json"])
+        self.assertEqual(code_c, 0)
+        contrast_data = json.loads(stdout_contrast.getvalue())
+        self.assertIsNone(contrast_data["blended"])
+        self.assertEqual(len(contrast_data["pairs"]), 1)
+        self.assertTrue(contrast_data["pairs"][0]["aa_normal"])
+
+        stdout_blend = io.StringIO()
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            with redirect_stdout(stdout_blend):
+                code_b = ep.main(
+                    ["--blend", "#EF4444", "12%", "#FFFFFF", "--text", "#991B1B", "--json"]
+                )
+        self.assertEqual(code_b, 0)
+        blend_data = json.loads(stdout_blend.getvalue())
+        self.assertEqual(blend_data["blended"]["effective"], "#FDE9E9")
+        self.assertEqual(blend_data["pairs"][0]["fg"], "#991B1B")
+        self.assertTrue(blend_data["pairs"][0]["aa_normal"])
+
+        # --help renders cleanly without argparse formatting error
+        help_out = io.StringIO()
+        with redirect_stdout(help_out):
+            with self.assertRaises(SystemExit) as ctx:
+                ep.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("--json", help_out.getvalue())
 
 
 @unittest.skipIf(Image is None, "Pillow tidak tersedia untuk membuat gambar uji sintetis.")
@@ -309,6 +405,172 @@ class TestExtractPalette(unittest.TestCase):
         self.assertIn("#FFFFFF", result_map)
         self.assertIn("#0F172A", result_map)
         self.assertIn("#F97316", result_map)
+
+    def test_compute_sample_size_and_tall_full_page_screenshot(self) -> None:
+        # Standard sizes remain bounded and square preserves 400x400
+        self.assertEqual(ep._compute_sample_size(400, 400), (400, 400))
+        self.assertEqual(ep._compute_sample_size(500, 500), (400, 400))
+        self.assertEqual(ep._compute_sample_size(100, 1000), (100, 1000))
+
+        # Tall desktop full-page screenshot preserves at least MIN_SHORT_DIM (240)
+        w_tall, h_tall = ep._compute_sample_size(1440, 7200)
+        self.assertGreaterEqual(w_tall, ep.MIN_SHORT_DIM)
+        self.assertLessEqual(h_tall, ep.MAX_LONG_DIM)
+
+        # Mobile full-page screenshot (390x3200) keeps fine UI CTA & stroke visible
+        img = Image.new("RGB", (390, 3200), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 389, 160], fill=(15, 23, 42))        # dark header
+        draw.rectangle([24, 600, 365, 648], fill=(249, 115, 22))   # #F97316 CTA (~1.3%)
+        draw.rectangle([24, 1400, 365, 1405], fill=(37, 99, 235)) # thin 6px #2563EB accent bar
+
+        tall_path = self.tmpdir / "mobile_fullpage.png"
+        img.save(tall_path)
+
+        palette = ep.extract_palette(str(tall_path), top=6)
+        hexes = [h for h, _pct, _cnt in palette]
+        self.assertIn("#FFFFFF", hexes)
+        self.assertIn("#0F172A", hexes)
+        self.assertIn("#F97316", hexes)
+        self.assertIn("#2563EB", hexes)
+
+    def test_monochrome_and_muted_high_contrast_accents_preserved(self) -> None:
+        # Case A: Light UI with 2D gradient photo + white card + tiny crisp monochrome black CTA (#18181B, 0.5%)
+        width, height = 200, 200
+        img_light = Image.new("RGB", (width, height))
+        for y in range(height):
+            for x in range(width):
+                r = round(210 + 40 * (x / (width - 1)))
+                g = round(215 + 35 * (y / (height - 1)))
+                b = round(220 + 30 * ((x + y) / (width + height - 2)))
+                img_light.putpixel((x, y), (r, g, b))
+
+        draw_l = ImageDraw.Draw(img_light)
+        draw_l.rectangle([10, 10, 189, 139], fill=(255, 255, 255))   # #FFFFFF card
+        draw_l.rectangle([20, 20, 179, 49], fill=(244, 244, 245))    # #F4F4F5 subtle bar
+        draw_l.rectangle([20, 155, 39, 164], fill=(24, 24, 27))      # #18181B black CTA (200 px = 0.5%)
+
+        light_path = self.tmpdir / "mono_cta_light.png"
+        img_light.save(light_path)
+
+        palette_light = ep.extract_palette(str(light_path), top=4)
+        self.assertIn("#18181B", [h for h, _pct, _cnt in palette_light])
+
+        # Case B: Dark UI with gradient + #09090B background + tiny crisp white CTA (#FFFFFF, 0.5%)
+        img_dark = Image.new("RGB", (width, height))
+        for y in range(height):
+            for x in range(width):
+                r = round(20 + 60 * (x / (width - 1)))
+                g = round(25 + 65 * (y / (height - 1)))
+                b = round(35 + 80 * ((x + y) / (width + height - 2)))
+                img_dark.putpixel((x, y), (r, g, b))
+
+        draw_d = ImageDraw.Draw(img_dark)
+        draw_d.rectangle([0, 0, 199, 119], fill=(9, 9, 11))          # #09090B dark bg (60%)
+        draw_d.rectangle([20, 155, 39, 164], fill=(255, 255, 255))   # #FFFFFF white CTA (0.5%)
+
+        dark_path = self.tmpdir / "mono_cta_dark.png"
+        img_dark.save(dark_path)
+
+        palette_dark = ep.extract_palette(str(dark_path), top=4)
+        self.assertIn("#FFFFFF", [h for h, _pct, _cnt in palette_dark])
+
+        # Case C: Editorial UI with warm paper #FBF8F3 + muted terracotta accent #8C5E4A (0.6%)
+        img_editorial = Image.new("RGB", (width, height))
+        for y in range(height):
+            for x in range(width):
+                v = round(180 + 50 * ((x + y) / (width + height - 2)))
+                img_editorial.putpixel((x, y), (v, v - 4, v - 10))
+
+        draw_e = ImageDraw.Draw(img_editorial)
+        draw_e.rectangle([0, 0, 199, 129], fill=(251, 248, 243))     # #FBF8F3 paper bg (65%)
+        draw_e.rectangle([20, 155, 43, 164], fill=(140, 94, 74))     # #8C5E4A muted accent (0.6%)
+
+        editorial_path = self.tmpdir / "muted_editorial.png"
+        img_editorial.save(editorial_path)
+
+        palette_ed = ep.extract_palette(str(editorial_path), top=4)
+        self.assertIn("#8C5E4A", [h for h, _pct, _cnt in palette_ed])
+
+    def test_jpeg_compressed_flat_blocks_and_cta_preserved(self) -> None:
+        # 300x300 UI with gradient hero + solid blocks saved as JPEG (> FINE_BIN_THRESHOLD unique colors)
+        width, height = 300, 300
+        img = Image.new("RGB", (width, height), (255, 255, 255))
+        for y in range(70, 210):
+            ty = (y - 70) / 139.0
+            for x in range(24, 276):
+                tx = (x - 24) / 251.0
+                img.putpixel(
+                    (x, y),
+                    (round(120 + 110 * tx), round(140 + 90 * ty), round(170 + 70 * (1 - tx))),
+                )
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 299, 44], fill=(15, 23, 42))        # #0F172A dark header (15%)
+        draw.rectangle([24, 225, 275, 285], fill=(241, 245, 249))  # #F1F5F9 card
+        draw.rectangle([40, 242, 84, 256], fill=(37, 99, 235))     # #2563EB tiny CTA (~0.75%)
+
+        jpg_path = self.tmpdir / "compressed_ui.jpg"
+        img.save(jpg_path, format="JPEG", quality=82)
+
+        with Image.open(jpg_path) as reopened:
+            raw_pixels = list(
+                reopened.get_flattened_data()
+                if hasattr(reopened, "get_flattened_data")
+                else reopened.getdata()
+            )
+        self.assertGreater(len(set(raw_pixels)), ep.FINE_BIN_THRESHOLD)
+
+        palette = ep.extract_palette(str(jpg_path), top=6)
+        labs = [ep._rgb_to_lab(ep.hex_to_rgb(h)) for h, _pct, _cnt in palette]
+
+        # All 4 key UI colors (#FFFFFF, #0F172A, #F1F5F9, #2563EB) must be recovered within Delta E < 5
+        for target_rgb in ((255, 255, 255), (15, 23, 42), (241, 245, 249), (37, 99, 235)):
+            target_lab = ep._rgb_to_lab(target_rgb)
+            min_dist = min(ep._delta_e(target_lab, lab) for lab in labs)
+            self.assertLess(min_dist, 5.0, msg=f"Target {target_rgb} missing from JPEG palette {palette}")
+
+        # Verify noisy coarse-binning flat block straddling >>2 boundary is still classified as flat
+        noisy_flat_counts = ep.Counter()
+        # 1800 gradient pixels (> FINE_BIN_THRESHOLD) + 1000 noisy solid pixels near (64, 128, 192)
+        for i in range(1800):
+            noisy_flat_counts[(10 + (i % 12) * 15, 10 + ((i // 12) % 12) * 15, 10 + (i // 144) * 15)] = 1
+        noisy_flat_counts[(64, 128, 192)] = 550
+        noisy_flat_counts[(63, 128, 192)] = 250
+        noisy_flat_counts[(65, 129, 191)] = 200
+        clusters, is_coarse = ep._cluster_colors(noisy_flat_counts)
+        self.assertTrue(is_coarse)
+        selected = ep._select_top_clusters(clusters, top=4, total_pixels=2800, is_coarse=is_coarse)
+        self.assertIn("#4080C0", [ep.rgb_to_hex(c.rep_rgb) for c in selected])
+
+    def test_image_cli_luminance_metadata_and_json_output(self) -> None:
+        img = Image.new("RGB", (100, 100), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 99, 19], fill=(17, 24, 39))     # #111827 (dark)
+        draw.rectangle([10, 30, 39, 49], fill=(37, 99, 235))  # #2563EB (mid)
+
+        path = self.tmpdir / "luminance_cli.png"
+        img.save(path)
+
+        stdout_text = io.StringIO()
+        with redirect_stdout(stdout_text):
+            code_text = ep.main(["--image", str(path), "--top", "4"])
+        self.assertEqual(code_text, 0)
+        text_out = stdout_text.getvalue()
+        self.assertIn("[L=1.000 light]", text_out)
+        self.assertIn("dark]", text_out)
+        self.assertIn("mid]", text_out)
+
+        stdout_json = io.StringIO()
+        with redirect_stdout(stdout_json):
+            code_json = ep.main(["--image", str(path), "--top", "4", "--json"])
+        self.assertEqual(code_json, 0)
+        payload = json.loads(stdout_json.getvalue())
+        self.assertEqual(payload["top"], 3)
+        tones = {item["hex"]: item["tone"] for item in payload["colors"]}
+        self.assertEqual(tones["#FFFFFF"], "light")
+        self.assertEqual(tones["#111827"], "dark")
+        self.assertEqual(tones["#2563EB"], "mid")
+        self.assertAlmostEqual(payload["colors"][0]["luminance"], 1.0, places=3)
 
 
 if __name__ == "__main__":
